@@ -12,6 +12,8 @@
 - 移除设备立即撤销；
 - 支持 HTTP / WebSocket；
 - 设备 IP **不参与鉴权**，只作为申请来源显示；动态 IP、换网络不会导致设备失效；
+- 已批准设备会记录 `lastAddress`（最近一次实际请求的来源 IP，内网/外网均可区分）；
+- 可通过 `DSH_CREDENTIALS_PATH` 指定 DSH 凭据文件路径（如 NAS 上放到 Docker volume）；
 - Web profile 的管理页嵌入 DSH **设置 → 局域网访问**；
 - Desktop 使用本机回环管理页 `http://127.0.0.1:8097/__manage`；
 - 本机 `127.0.0.1` 访问 8097 直接放行，不进入设备配对；

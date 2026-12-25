@@ -118,7 +118,7 @@ window.__ModuleLoader__.load({
           : devices.map((item) => h('div', { key: item.id, style: styles.row },
               h('div', { style: styles.main },
                 h('span', { style: styles.title }, item.label),
-                h('span', { style: styles.sub }, `批准于 ${formatTime(item.approvedAt)} · 最后活跃 ${formatTime(item.lastSeen)}${item.fingerprint ? ' · 指纹 ' + item.fingerprint.slice(0, 12) : ''}`)),
+                h('span', { style: styles.sub }, `批准于 ${formatTime(item.approvedAt)} · 最后活跃 ${formatTime(item.lastSeen)}${item.lastAddress ? ' · 最后来源 ' + item.lastAddress : ''}${item.fingerprint ? ' · 指纹 ' + item.fingerprint.slice(0, 12) : ''}`)),
               h('div', { style: styles.actions },
                 h('button', { type: 'button', style: styles.button, disabled: busy !== '', onClick: () => void act(item.id, 'remove') }, '移除')))));
     }

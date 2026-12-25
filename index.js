@@ -101,6 +101,7 @@ export function apply(ctx, config = {}) {
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('lan-access: invalid port');
     const tlsConfig = config.tls;
     const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
+    const credentialsPath = process.env.DSH_CREDENTIALS_PATH || path.join(dshHome, '.credentials.yaml');
     const registryDir = path.join(dshHome, 'lan-access');
     const registryFile = path.join(registryDir, 'devices.json');
 
@@ -199,7 +200,7 @@ export function apply(ctx, config = {}) {
         if (browserSecretCache !== undefined && now - browserSecretAt < 10_000) return browserSecretCache;
         browserSecretAt = now;
         try {
-            const text = fs.readFileSync(path.join(dshHome, '.credentials.yaml'), 'utf8');
+            const text = fs.readFileSync(credentialsPath, 'utf8');
             const match = text.match(/client-connection\/browser-session:[\s\S]*?secret:\s*(\S+)/u);
             const decoded = match === null ? undefined : decodeB64Url(match[1]);
             browserSecretCache = decoded?.length === 32 ? decoded : undefined;
@@ -293,6 +294,7 @@ export function apply(ctx, config = {}) {
                 fingerprint: record.fingerprint ?? '',
                 userAgent: record.userAgent ?? '',
                 address: record.address ?? '',
+                lastAddress: record.lastAddress ?? '',
                 approvedAt: record.approvedAt,
                 lastSeen: record.lastSeen
             }));
@@ -675,7 +677,7 @@ export function apply(ctx, config = {}) {
     const main = document.createElement('div'); main.className = 'main';
     const title = document.createElement('div'); title.className = 'title'; title.textContent = item.label || '未命名设备';
     const sub = document.createElement('div'); sub.className = 'sub';
-    sub.textContent = (item.approvedAt ? '批准于 ' + fmt(item.approvedAt) : fmt(item.createdAt)) + (item.fingerprint ? ' · 指纹 ' + item.fingerprint.slice(0, 16) : '') + (item.address ? ' · ' + item.address : '');
+    sub.textContent = (item.approvedAt ? '批准于 ' + fmt(item.approvedAt) : fmt(item.createdAt)) + (item.fingerprint ? ' · 指纹 ' + item.fingerprint.slice(0, 16) : '') + ' · 批准来源 ' + (item.address || '未知') + (item.lastAddress ? ' · 最后来源 ' + item.lastAddress : '');
     main.append(title, sub); div.append(main);
     const box = document.createElement('div');
     for (const [label, action, primary] of actions) {
@@ -805,6 +807,7 @@ export function apply(ctx, config = {}) {
         const device = verifyDevice(req);
         if (device !== undefined) {
             device.lastSeen = Date.now();
+            device.lastAddress = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/u, '');
             proxyHttp(req, res);
             return;
         }
@@ -823,10 +826,16 @@ export function apply(ctx, config = {}) {
         }, requestHandler)
         : http.createServer(requestHandler);
     server.on('upgrade', (req, socket, head) => {
-        if (!isLoopback(req) && verifyDevice(req) === undefined) {
+        const loopback = isLoopback(req);
+        const device = loopback ? undefined : verifyDevice(req);
+        if (!loopback && device === undefined) {
             socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
             socket.destroy();
             return;
+        }
+        if (device !== undefined) {
+            device.lastSeen = Date.now();
+            device.lastAddress = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/u, '');
         }
         try {
             proxyUpgrade(req, socket, head);
