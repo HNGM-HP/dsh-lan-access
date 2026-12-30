@@ -695,6 +695,12 @@ export function apply(ctx, config = {}) {
             sendJson(res, 400, { error: 'invalid-body', message: '请求格式错误。' });
             return;
         }
+        // Re-check after the body arrives so parallel guesses cannot all slip
+        // past the limit check before the first five failures are recorded.
+        if (gateAttempt(req).state.blockedUntil > Date.now()) {
+            sendJson(res, 429, { error: 'rate-limited', message: '尝试次数过多，请稍后再试。' });
+            return;
+        }
         const password = typeof body?.password === 'string' ? body.password : '';
         if (!passwordMatches(password)) {
             const state = recordGateFailure(req);
