@@ -15,6 +15,16 @@ const DEVICE_COOKIE = 'dsh-lan-device';
 const CANDIDATE_COOKIE = 'dsh-lan-candidate';
 const DEVICE_MAX_AGE = 10 * 365 * 24 * 60 * 60;
 const CANDIDATE_MAX_AGE = 24 * 60 * 60;
+const GATE_VERSION = 1;
+const GATE_MAX_FAILURES = 5;
+const GATE_WINDOW_MS = 10 * 60 * 1000;
+const GATE_BLOCK_MS = 15 * 60 * 1000;
+const PAGE_HEADERS = {
+    'cache-control': 'no-store',
+    'referrer-policy': 'no-referrer',
+    'x-content-type-options': 'nosniff',
+    'x-frame-options': 'DENY'
+};
 
 function b64url(value) {
     return Buffer.from(value).toString('base64').replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/u, '');
@@ -100,6 +110,8 @@ export function apply(ctx, config = {}) {
     const port = Number(config.port ?? 8097);
     if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('lan-access: invalid port');
     const tlsConfig = config.tls;
+    const gatePassword = typeof config.enrollPassword === 'string' ? config.enrollPassword : '';
+    const gateDigest = gatePassword === '' ? undefined : crypto.createHash('sha256').update(gatePassword, 'utf8').digest();
     const dshHome = process.env.DSH_HOME ?? path.join(os.homedir(), '.dsh');
     const credentialsPath = process.env.DSH_CREDENTIALS_PATH || path.join(dshHome, '.credentials.yaml');
     const registryDir = path.join(dshHome, 'lan-access');
@@ -110,6 +122,53 @@ export function apply(ctx, config = {}) {
 
     let registry = loadRegistry();
     let saveChain = Promise.resolve();
+    // Pending requests created before the password gate existed are discarded;
+    // approved devices are untouched.
+    let droppedLegacyPending = 0;
+    for (const [id, record] of Object.entries(registry.pending)) {
+        if (record === null || typeof record !== 'object' || record.gateVersion !== GATE_VERSION) {
+            delete registry.pending[id];
+            droppedLegacyPending += 1;
+        }
+    }
+    if (droppedLegacyPending > 0) void saveRegistry();
+    if (droppedLegacyPending > 0) ctx.logger?.info?.(`lan-access: dropped ${String(droppedLegacyPending)} legacy pending request(s)`);
+
+    const gateAttempts = new Map();
+
+    function clientAddress(req) {
+        return String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/u, '') || 'unknown';
+    }
+
+    function gateAttempt(req) {
+        const address = clientAddress(req);
+        const now = Date.now();
+        let state = gateAttempts.get(address);
+        const expired = state !== undefined && ((state.blockedUntil > 0 && state.blockedUntil <= now) || (state.blockedUntil === 0 && now - state.firstAt > GATE_WINDOW_MS));
+        if (state === undefined || expired) {
+            state = { failures: 0, firstAt: now, blockedUntil: 0 };
+            gateAttempts.set(address, state);
+            if (gateAttempts.size > 1024) {
+                for (const [key, value] of gateAttempts) {
+                    if ((value.blockedUntil > 0 && value.blockedUntil <= now) || (value.blockedUntil === 0 && now - value.firstAt > GATE_WINDOW_MS)) gateAttempts.delete(key);
+                }
+            }
+        }
+        return { address, state };
+    }
+
+    function recordGateFailure(req) {
+        const { state } = gateAttempt(req);
+        state.failures += 1;
+        if (state.failures >= GATE_MAX_FAILURES) state.blockedUntil = Date.now() + GATE_BLOCK_MS;
+        return state;
+    }
+
+    function passwordMatches(input) {
+        if (gateDigest === undefined) return false;
+        const actual = crypto.createHash('sha256').update(String(input ?? ''), 'utf8').digest();
+        return crypto.timingSafeEqual(actual, gateDigest);
+    }
 
     function defaultRegistry() {
         return { version: 1, secret: b64url(crypto.randomBytes(32)), devices: {}, pending: {} };
@@ -267,6 +326,19 @@ export function apply(ctx, config = {}) {
         return internalCookieCache;
     }
 
+    let touchTimer;
+    function touchDevice(device, req) {
+        device.lastSeen = Date.now();
+        device.lastAddress = clientAddress(req);
+        if (touchTimer === undefined) {
+            touchTimer = setTimeout(() => {
+                touchTimer = undefined;
+                void saveRegistry();
+            }, 3000);
+            touchTimer.unref?.();
+        }
+    }
+
     function deviceLabel(record) {
         return safeLabel(record?.label ?? record?.fingerprint, '未命名设备');
     }
@@ -399,26 +471,135 @@ export function apply(ctx, config = {}) {
         sendJson(res, 404, { error: 'not-found' });
     }
 
-    function pendingFor(req, candidate) {
-        if (candidate !== undefined) return candidate;
+    function createPending(req, fingerprint) {
         const id = randomId();
         const now = Date.now();
         const userAgent = String(req.headers['user-agent'] ?? '').slice(0, 400);
         const record = {
             id,
+            gateVersion: GATE_VERSION,
             label: describeUserAgent(userAgent),
             createdAt: now,
             lastSeen: now,
             userAgent,
-            address: String(req.socket?.remoteAddress ?? '').slice(0, 80),
-            fingerprint: ''
+            address: clientAddress(req),
+            fingerprint: fingerprint === '' ? '' : hashFingerprint(fingerprint)
         };
         registry.pending[id] = record;
-        void saveRegistry();
         return record;
     }
 
-    function waitingPage(candidate) {
+    function gatePage() {
+        return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DSH 访问申请</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font-family: system-ui, -apple-system, "Segoe UI", sans-serif; margin: 0; min-height: 100vh; display: grid; place-items: center; background: #f5f6f8; color: #1c1c1e; }
+  .card { width: min(420px, calc(100vw - 48px)); background: #fff; border-radius: 16px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,.12); }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p { color: #555; line-height: 1.6; margin: 0 0 12px; }
+  label { display: block; font-size: 13px; color: #555; margin-bottom: 6px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #ccd; font-size: 16px; }
+  button { margin-top: 14px; border: 0; border-radius: 8px; padding: 10px 16px; background: #247bbf; color: #fff; font-size: 14px; cursor: pointer; }
+  button:disabled { opacity: .5; cursor: default; }
+  [hidden] { display: none !important; }
+  .hint { font-size: 13px; color: #777; min-height: 1.2em; }
+  @media (prefers-color-scheme: dark) { body { background: #16171a; color: #f2f2f2; } .card { background: #23252a; } p, .hint, label { color: #b8b9bd; } input { background: #2c2f36; color: #f2f2f2; border-color: #444; } }
+</style>
+</head>
+<body>
+<main class="card">
+  <h1>申请访问 DSH</h1>
+  <p>这台设备还没有获准访问。请输入入口密码并点击「申请」，管理员批准后即可进入。</p>
+  <form id="gate-form">
+    <label for="password">入口密码</label>
+    <input id="password" name="password" type="password" inputmode="numeric" autocomplete="off" required maxlength="64">
+    <button id="submit" type="submit">申请</button>
+  </form>
+  <div id="waiting" hidden>
+    <p id="waiting-text">申请已提交，正在等待管理员批准…</p>
+  </div>
+  <p class="hint" id="status" role="status"></p>
+</main>
+<script>
+(() => {
+  const form = document.getElementById('gate-form');
+  const input = document.getElementById('password');
+  const submit = document.getElementById('submit');
+  const waiting = document.getElementById('waiting');
+  const waitingText = document.getElementById('waiting-text');
+  const status = document.getElementById('status');
+  let timer = null;
+  let stopped = false;
+  const fingerprint = () => {
+    try {
+      return JSON.stringify({ ua: navigator.userAgent, language: navigator.language, platform: navigator.platform, width: screen.width, height: screen.height, dpr: window.devicePixelRatio || 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
+    } catch { return navigator.userAgent || ''; }
+  };
+  const setStatus = (text) => { status.textContent = text || ''; };
+  const stopPoll = () => { stopped = true; if (timer !== null) clearTimeout(timer); timer = null; };
+  const showGate = (message) => {
+    stopPoll();
+    waiting.hidden = true;
+    form.hidden = false;
+    submit.disabled = false;
+    setStatus(message || '');
+    setTimeout(() => input.focus(), 0);
+  };
+  const showWaiting = (message) => {
+    stopped = false;
+    form.hidden = true;
+    waiting.hidden = false;
+    submit.disabled = false;
+    waitingText.textContent = message || '申请已提交，正在等待管理员批准…';
+    setStatus('');
+    schedulePoll(0);
+  };
+  const schedulePoll = (delay) => {
+    if (stopped) return;
+    if (timer !== null) clearTimeout(timer);
+    timer = setTimeout(poll, delay);
+  };
+  const poll = async () => {
+    if (stopped) return;
+    try {
+      const response = await fetch('/__lan/status', { cache: 'no-store' });
+      const value = await response.json();
+      if (value.state === 'approved') { stopPoll(); waitingText.textContent = '已批准，正在进入…'; location.replace('/'); return; }
+      if (value.state === 'pending') { waitingText.textContent = '申请已提交，正在等待管理员批准…'; schedulePoll(2000); return; }
+      showGate('本次申请已失效或已被拒绝，请重新输入密码申请。');
+    } catch { waitingText.textContent = '连接暂时中断，正在重试…'; schedulePoll(3000); }
+  };
+  form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const password = input.value;
+    if (!password) { setStatus('请输入入口密码。'); input.focus(); return; }
+    submit.disabled = true;
+    setStatus('正在提交申请…');
+    try {
+      const response = await fetch('/__lan/apply', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ password, fingerprint: fingerprint() }) });
+      let value = {};
+      try { value = await response.json(); } catch {}
+      if (response.ok) { input.value = ''; showWaiting(value.state === 'approved' ? '已批准，正在进入…' : '申请已提交，正在等待管理员批准…'); return; }
+      submit.disabled = false;
+      setStatus(value.message || '申请失败，请稍后重试。');
+      if (response.status === 401) { input.value = ''; input.focus(); }
+    } catch {
+      submit.disabled = false;
+      setStatus('网络连接失败，请检查网络后重试。');
+    }
+  });
+})();
+</script>
+</body>
+</html>`;
+    }
+
+    function waitingPage() {
         return `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -431,43 +612,35 @@ export function apply(ctx, config = {}) {
   .card { width: min(420px, calc(100vw - 48px)); background: #fff; border-radius: 16px; padding: 28px; box-shadow: 0 12px 40px rgba(0,0,0,.12); }
   h1 { font-size: 20px; margin: 0 0 8px; }
   p { color: #555; line-height: 1.6; margin: 0 0 12px; }
-  .code { font-family: ui-monospace, monospace; background: #f0f1f4; border-radius: 8px; padding: 10px 12px; word-break: break-all; }
   .hint { font-size: 13px; color: #777; }
   button { margin-top: 14px; border: 0; border-radius: 8px; padding: 10px 16px; background: #247bbf; color: #fff; font-size: 14px; cursor: pointer; }
-  button:disabled { opacity: .5; cursor: default; }
-  @media (prefers-color-scheme: dark) { body { background: #16171a; color: #f2f2f2; } .card { background: #23252a; } p, .hint { color: #b8b9bd; } .code { background: #2c2f36; } }
+  [hidden] { display: none !important; }
+  @media (prefers-color-scheme: dark) { body { background: #16171a; color: #f2f2f2; } .card { background: #23252a; } p, .hint { color: #b8b9bd; } }
 </style>
 </head>
 <body>
 <main class="card">
   <h1>等待批准</h1>
-  <p>这台设备还没有获准访问。请在电脑上打开 DSH 的「设置 → 局域网访问」，确认并允许本次请求。</p>
-  <div class="code">设备请求：${candidate.id}</div>
-  <p class="hint" id="status">正在等待批准…</p>
+  <p>申请已提交。请在管理员设备上打开 DSH 的「设置 → 局域网访问」，确认并允许本次申请。</p>
+  <p class="hint" id="status">正在等待管理员批准…</p>
   <button id="retry" type="button" hidden>重新申请</button>
 </main>
 <script>
 (() => {
   const status = document.getElementById('status');
   const retry = document.getElementById('retry');
-  const fingerprint = () => {
-    try {
-      return JSON.stringify({ ua: navigator.userAgent, language: navigator.language, platform: navigator.platform, width: screen.width, height: screen.height, dpr: window.devicePixelRatio || 1, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone });
-    } catch { return navigator.userAgent || ''; }
-  };
-  const report = () => fetch('/__lan/enroll', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ fingerprint: fingerprint() }) }).catch(() => {});
-  report();
   let stopped = false;
   const poll = async () => {
     if (stopped) return;
     try {
       const response = await fetch('/__lan/status', { cache: 'no-store' });
       const value = await response.json();
-      if (value.state === 'approved') { status.textContent = '已批准，正在进入…'; location.replace('/'); return; }
-      if (value.state === 'rejected') { status.textContent = '本次请求已被拒绝。'; retry.hidden = false; return; }
-      status.textContent = '正在等待批准…';
-    } catch { status.textContent = '连接暂时中断，正在重试…'; }
-    setTimeout(poll, 2000);
+      if (value.state === 'approved') { stopped = true; status.textContent = '已批准，正在进入…'; location.replace('/'); return; }
+      if (value.state === 'pending') { status.textContent = '正在等待管理员批准…'; setTimeout(poll, 2000); return; }
+      stopped = true;
+      status.textContent = '本次申请已失效或已被拒绝，请重新申请。';
+      retry.hidden = false;
+    } catch { status.textContent = '连接暂时中断，正在重试…'; setTimeout(poll, 3000); }
   };
   retry.addEventListener('click', () => location.reload());
   poll();
@@ -477,37 +650,84 @@ export function apply(ctx, config = {}) {
 </html>`;
     }
 
-    function serveWaiting(req, res) {
-        const candidate = verifyCandidate(req) ?? pendingFor(req);
-        const html = waitingPage(candidate);
-        const headers = {
+    function serveGate(req, res) {
+        const html = gatePage();
+        res.writeHead(200, {
+            ...PAGE_HEADERS,
             'content-type': 'text/html; charset=utf-8',
-            'cache-control': 'no-store',
-            'content-length': Buffer.byteLength(html)
-        };
-        const cookie = cookieHeader(CANDIDATE_COOKIE, candidateCookieFor(candidate.id), CANDIDATE_MAX_AGE);
-        res.writeHead(200, { ...headers, 'set-cookie': cookie });
+            'content-length': Buffer.byteLength(html),
+            'set-cookie': cookieHeader(CANDIDATE_COOKIE, '', 0)
+        });
         res.end(html);
     }
 
-    async function handleEnroll(req, res) {
-        const id = candidateId(req);
-        const candidate = id === undefined ? undefined : registry.pending[id];
-        if (candidate === undefined) {
-            sendJson(res, 404, { state: registry.devices[id] !== undefined ? 'approved' : 'unknown' });
+    function serveWaiting(req, res) {
+        const html = waitingPage();
+        res.writeHead(200, {
+            ...PAGE_HEADERS,
+            'content-type': 'text/html; charset=utf-8',
+            'content-length': Buffer.byteLength(html)
+        });
+        res.end(html);
+    }
+
+    async function handleApply(req, res) {
+        if (gateDigest === undefined) {
+            sendJson(res, 503, { error: 'gate-unconfigured', message: '入口密码未配置，请联系管理员。' });
+            return;
+        }
+        const attempt = gateAttempt(req);
+        if (attempt.state.blockedUntil > Date.now()) {
+            const body = JSON.stringify({ error: 'rate-limited', message: '尝试次数过多，请稍后再试。' });
+            res.writeHead(429, {
+                'content-type': 'application/json; charset=utf-8',
+                'cache-control': 'no-store',
+                'retry-after': String(Math.max(1, Math.ceil((attempt.state.blockedUntil - Date.now()) / 1000))),
+                'content-length': Buffer.byteLength(body)
+            });
+            res.end(body);
             return;
         }
         let body;
         try {
             body = JSON.parse(await readBody(req));
         } catch {
-            body = {};
+            sendJson(res, 400, { error: 'invalid-body', message: '请求格式错误。' });
+            return;
         }
+        const password = typeof body?.password === 'string' ? body.password : '';
+        if (!passwordMatches(password)) {
+            const state = recordGateFailure(req);
+            sendJson(res, 401, {
+                error: 'invalid-password',
+                message: state.blockedUntil > Date.now() ? '密码错误，尝试次数过多，请稍后再试。' : '密码错误，请重试。'
+            });
+            return;
+        }
+        gateAttempts.delete(attempt.address);
         const fingerprint = typeof body?.fingerprint === 'string' ? body.fingerprint.slice(0, 1200) : '';
-        candidate.fingerprint = fingerprint === '' ? candidate.fingerprint : hashFingerprint(fingerprint);
-        candidate.lastSeen = Date.now();
+        const id = candidateId(req);
+        const existing = id === undefined ? undefined : registry.devices[id];
+        if (existing !== undefined) {
+            sendJson(res, 200, { state: 'approved' });
+            return;
+        }
+        let pending = id === undefined ? undefined : registry.pending[id];
+        if (pending === undefined) {
+            pending = createPending(req, fingerprint);
+        } else {
+            pending.lastSeen = Date.now();
+            if (fingerprint !== '') pending.fingerprint = hashFingerprint(fingerprint);
+        }
         await saveRegistry();
-        sendJson(res, 200, { ok: true });
+        const response = JSON.stringify({ state: 'pending', id: pending.id });
+        res.writeHead(200, {
+            'content-type': 'application/json; charset=utf-8',
+            'cache-control': 'no-store',
+            'content-length': Buffer.byteLength(response),
+            'set-cookie': cookieHeader(CANDIDATE_COOKIE, candidateCookieFor(pending.id), CANDIDATE_MAX_AGE)
+        });
+        res.end(response);
     }
 
     function handleStatus(req, res) {
@@ -782,8 +1002,8 @@ export function apply(ctx, config = {}) {
             return;
         }
         if (pathname.startsWith('/__lan/')) {
-            if (req.method === 'POST' && pathname === '/__lan/enroll') {
-                void handleEnroll(req, res);
+            if (req.method === 'POST' && pathname === '/__lan/apply') {
+                void handleApply(req, res);
                 return;
             }
             if (req.method === 'GET' && pathname === '/__lan/status') {
@@ -806,8 +1026,7 @@ export function apply(ctx, config = {}) {
         }
         const device = verifyDevice(req);
         if (device !== undefined) {
-            device.lastSeen = Date.now();
-            device.lastAddress = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/u, '');
+            touchDevice(device, req);
             proxyHttp(req, res);
             return;
         }
@@ -816,7 +1035,11 @@ export function apply(ctx, config = {}) {
             res.end('device approval required\n');
             return;
         }
-        serveWaiting(req, res);
+        if (verifyCandidate(req) !== undefined) {
+            serveWaiting(req, res);
+        } else {
+            serveGate(req, res);
+        }
     }
 
     const server = tlsConfig?.certFile && tlsConfig?.keyFile
@@ -833,10 +1056,7 @@ export function apply(ctx, config = {}) {
             socket.destroy();
             return;
         }
-        if (device !== undefined) {
-            device.lastSeen = Date.now();
-            device.lastAddress = String(req.socket?.remoteAddress ?? '').replace(/^::ffff:/u, '');
-        }
+        if (device !== undefined) touchDevice(device, req);
         try {
             proxyUpgrade(req, socket, head);
         } catch (error) {

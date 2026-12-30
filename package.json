@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-lan-access",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "private": true,
   "type": "module",
   "description": "Device-approved LAN access to the native DSH Web UI.",

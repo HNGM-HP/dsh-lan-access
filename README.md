@@ -7,7 +7,9 @@
 ## 特性
 
 - 监听一个可配置端口（默认 `0.0.0.0:8097`），反代到本机 DSH Web；
-- 新设备第一次访问显示等待页，owner 在管理页允许后才放行；
+- **入口密码闸门**：新设备第一次访问只显示密码表单，不会产生待批准记录；只有输入正确的
+  `enrollPassword` 并点击「申请」后，后端才创建待批准记录；
+- 待批准请求必须由 owner 在管理页点允许后才能进入原生 DSH Web；
 - 已批准设备获得持久 HttpOnly 设备 Cookie，DSH/容器重启后不需要重新配对；
 - 移除设备立即撤销；
 - 支持 HTTP / WebSocket；
@@ -23,6 +25,10 @@
 
 设备真正的凭据是审批后签发的设备 Cookie（随机设备 ID + HMAC + 注册表），
 不是 IP，也不是浏览器指纹。指纹（UA/系统/屏幕/语言/时区哈希）只用于识别和展示。
+
+未配置 `enrollPassword` 时，新设备申请会被拒绝（fail-closed）；已批准设备不受影响。
+密码错误会按来源 IP 限速：10 分钟内失败 5 次后封禁 15 分钟。升级到带闸门的版本时，
+旧版产生的未批准请求会被丢弃，已批准设备保持不变。
 
 P1 仅支持 HTTP。通过公网端口映射使用时，链路不加密；`tls.certFile` / `tls.keyFile`
 配置入口已预留，但尚未验收。不要把 DSH 管理入口（通常是 8096）映射到公网，只映射
@@ -59,6 +65,7 @@ docker logs dsh 2>&1 | grep 'dsh web:' | tail -1
 ## 使用
 
 - 设备访问 `http://<主机>:8097`；
+- 新设备输入入口密码，点击 **申请**，页面进入等待批准；
 - 在管理页点 **允许**：
   - Web profile：DSH 设置 → 局域网访问；
   - Desktop：`http://127.0.0.1:8097/__manage`（只有本机可打开）；
@@ -73,6 +80,9 @@ docker logs dsh 2>&1 | grep 'dsh web:' | tail -1
 config:
   bind: 0.0.0.0
   port: 8097
+  # 必填：新设备申请入口密码；不配置则新设备无法申请（已批准设备仍可用）。
+  # 建议放在 profile 自己的 cordis.patch.yml 里，不要把真实密码提交到公开仓库。
+  enrollPassword: "your-entry-password"
   # 可选，未验收：
   # tls:
   #   certFile: /path/to/cert.pem
